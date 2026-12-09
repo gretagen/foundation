@@ -21,7 +21,7 @@ usage() {
    ,` /^_ .-~^~-.__\#
   /    ^\/,,@@@,, ;|
  |      \!!@@@@@!! ^,
-#.    .\; '9@@@P'   ^, 
+#.    .\; '9@@@P'   ^,
 ###./^ ----,_^^      /@-._
               ^--._,o@@@@@@
                  ^;@@@@@@@@@
@@ -33,8 +33,8 @@ Usage: capture <directory>
 
 This command allows you to build an ISO image out of a HaliadeSYS root filesystem tree.
 Make sure you have a kernel installed in the root filesystem tree before building an iso, otherwise it will fail.
-The ISO images are stored in the "/systems" directory.
-They are organized via date, as "haliadesys-$date.iso".
+The ISO images are stored in the "/systems" directory (override with CAPTURE_ISO_DIR).
+They are named "haliadesys-<date>-<time>.iso".
 EOF
     exit 0
 }
@@ -45,28 +45,38 @@ cmd_rebuild() {
     [ -d "$dir" ] || die "directory not found: $dir"
     [ "$(id -u)" -eq 0 ] || die "You need superuser privileges to capture a rootfs."
 
-    # auto-detect kernel — `|| true` is load-bearing: with pipefail an
+    # auto-detect kernel. `|| true` is load-bearing: with pipefail an
     # unmatched glob makes ls exit 2 and would kill the script BEFORE
     # die() could print anything (the original silent-failure bug).
+    # sort -V alone decides (highest version wins); an `ls -t` prefix
+    # would only be re-sorted away by it anyway.
     local vmlinuz=""
-    vmlinuz=$(ls -t "$dir"/boot/vmlinuz-* 2>/dev/null | sort -V | tail -1) || true
+    vmlinuz=$(ls "$dir"/boot/vmlinuz-* 2>/dev/null | sort -V | tail -1) || true
     [ -n "$vmlinuz" ] || die "Cannot build an ISO of this tree, Are you sure there is a kernel installed inside?"
     local vmlinuz_name
     vmlinuz_name=$(basename "$vmlinuz")
     echo "Using kernel: $vmlinuz_name"
 
-    local rootfs="$dir"
     local output_dir="${CAPTURE_ISO_DIR:-/systems}"
     local output_dir_created=false
     if [ ! -d "$output_dir" ]; then
         mkdir -p "$output_dir"
         output_dir_created=true
     fi
-    local date
-    date=$(date +%Y%m%d)
-    local output="$output_dir/haliadesys-$date.iso"
-    local iso_root
-    iso_root=$(mktemp -d /tmp/iso_root.XXXXXX)
+    local output
+    output="$output_dir/haliadesys-$(date +%Y%m%d-%H%M%S).iso"
+
+    # every intermediate lives in one private build dir; the EXIT trap
+    # frees it on ANY exit path (success, die, ctrl-C), and mktemp means
+    # concurrent runs cannot clobber each other's artifacts.
+    local build_dir
+    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/capture.XXXXXX")
+    # expanded now on purpose: build_dir is local to cmd_rebuild, so a
+    # late expansion at signal time would hit it unbound under `set -u`
+    # shellcheck disable=SC2064
+    trap "rm -rf '$build_dir'" EXIT
+    local iso_root="$build_dir/iso_root"
+    local initramfs_dir="$build_dir/initramfs-live"
 
     # checks
     for cmd in mksquashfs cpio xorriso; do
@@ -74,6 +84,22 @@ cmd_rebuild() {
     done
     local limine="$dir/usr/bin/limine"
     [ -x "$limine" ] || die "limine binary not found at $limine"
+
+    # required files. Without these the ISO cannot boot at all, so a
+    # missing one must fail the build now instead of surfacing later as
+    # a cryptic xorriso error, or worse, a BIOS-less image that looks
+    # like a success (the limine blobs used to be copied with `|| true`).
+    local rf
+    for rf in \
+        "$dir/usr/bin/busybox" \
+        "$dir/usr/share/limine/limine-bios-cd.bin" \
+        "$dir/usr/share/limine/limine-uefi-cd.bin" \
+        "$dir/usr/share/limine/limine-bios.sys" \
+        "$dir/usr/share/limine/BOOTX64.EFI" \
+        "$dir/usr/lib64/ld-linux-x86-64.so.2" \
+        "$dir/usr/lib64/libc.so.6"; do
+        [ -e "$rf" ] || die "required file missing: $rf"
+    done
 
     # extra cmdline from definition.lua
     local extra_cmdline=""
@@ -87,8 +113,8 @@ cmd_rebuild() {
     fi
 
     echo "Building rootfs.squashfs..."
-    rm -f /tmp/rootfs.squashfs
-    cat > /tmp/squashfs-excludes << 'EOFEX'
+    local excludes="$build_dir/squashfs-excludes"
+    cat > "$excludes" << 'EOFEX'
 dev/
 proc/
 sys/
@@ -109,40 +135,67 @@ usr/lib/firmware/netronome/
 usr/lib/firmware/dpaa2/
 usr/lib/firmware/ti-connectivity/
 usr/lib/firmware/radeon/
+usr/lib/python3*/
+usr/lib/perl5/
+var/cache/
+var/tmp/
+root/.npm
+root/.cache
 EOFEX
     if [ -d "$dir/usr/lib" ]; then
-        find "$dir/usr/lib" -name '*.a' -printf 'usr/lib/%P\n' >> /tmp/squashfs-excludes 2>/dev/null || true
-        find "$dir/usr/lib" -name '*.la' -printf 'usr/lib/%P\n' >> /tmp/squashfs-excludes 2>/dev/null || true
+        # static archives: drop them, but keep the glibc/libgcc ones the
+        # toolchain needs to actually link anything inside the live env
+        find "$dir/usr/lib" -name '*.a' \
+            -not -name 'libgcc*' \
+            -not -name 'libc_nonshared.a' -not -name 'libc.a' \
+            -not -name 'libpthread.a' -not -name 'libm.a' \
+            -not -name 'libdl.a' -not -name 'librt.a' \
+            -not -name 'libresolv.a' -not -name 'libmvec.a' \
+            -not -name 'libmcheck.a' \
+            -printf 'usr/lib/%P\n' >> "$excludes" 2>/dev/null || true
+        find "$dir/usr/lib" -name '*.la' -printf 'usr/lib/%P\n' >> "$excludes" 2>/dev/null || true
     fi
 
-    mksquashfs "$dir" /tmp/rootfs.squashfs -comp zstd -Xcompression-level 15 \
-        -force-uid 0 -force-gid 0 -ef /tmp/squashfs-excludes
+    mksquashfs "$dir" "$build_dir/rootfs.squashfs" -comp zstd -Xcompression-level 15 \
+        -force-uid 0 -force-gid 0 -ef "$excludes"
+    echo "Squashfs size: $(du -h "$build_dir/rootfs.squashfs" | cut -f1)"
 
     echo "Building live initramfs..."
-    rm -rf /tmp/initramfs-live
-    mkdir -p /tmp/initramfs-live/bin /tmp/initramfs-live/lib64 /tmp/initramfs-live/dev /tmp/initramfs-live/proc /tmp/initramfs-live/sys /tmp/initramfs-live/run /tmp/initramfs-live/sbin
-    cp "$dir"/usr/bin/busybox /tmp/initramfs-live/bin/ 2>/dev/null || true
+    mkdir -p "$initramfs_dir/bin" "$initramfs_dir/lib64" "$initramfs_dir/dev" \
+        "$initramfs_dir/proc" "$initramfs_dir/sys" "$initramfs_dir/run" "$initramfs_dir/sbin"
+    # busybox is required (checked above): with it gone the symlinks
+    # below would dangle and the initramfs would silently have no shell
+    cp "$dir/usr/bin/busybox" "$initramfs_dir/bin/"
     for applet in sh mount umount switch_root mkdir losetup cat sleep echo mknod ln grep sed ls modprobe blkid fsck touch chmod reboot halt poweroff; do
-        ln -sf /bin/busybox /tmp/initramfs-live/bin/$applet 2>/dev/null || true
+        ln -sf /bin/busybox "$initramfs_dir/bin/$applet"
     done
-    ln -sf /bin/busybox /tmp/initramfs-live/sbin/modprobe 2>/dev/null || true
-    mkdir -p /tmp/initramfs-live/lib64
+    ln -sf /bin/busybox "$initramfs_dir/sbin/modprobe"
+
     for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libresolv.so.2; do
-        [ -f "$dir/usr/lib64/$lib" ] && cp "$dir/usr/lib64/$lib" /tmp/initramfs-live/lib64/
+        [ -e "$dir/usr/lib64/$lib" ] && cp "$dir/usr/lib64/$lib" "$initramfs_dir/lib64/"
     done
+
+    # GPU firmware for the builtin DRM drivers (nouveau, i915, xe, amdgpu).
+    # They probe BEFORE switch_root while this initramfs is still the
+    # root. Without the firmware the probe falls back to a degraded path
+    # and the KMS takeover of the firmware framebuffer never happens (all
+    # displays stay dark or stuck on simpledrm). Kernel firmware loader
+    # looks in /lib/firmware.
     for fw in nvidia i915 xe amdgpu; do
         if [ -d "$dir/usr/lib/firmware/$fw" ]; then
-            mkdir -p /tmp/initramfs-live/lib/firmware
-            cp -r "$dir/usr/lib/firmware/$fw" /tmp/initramfs-live/lib/firmware/
+            mkdir -p "$initramfs_dir/lib/firmware"
+            cp -r "$dir/usr/lib/firmware/$fw" "$initramfs_dir/lib/firmware/"
         fi
     done
 
-    cat > /tmp/initramfs-live/init << 'INITEOF'
+    cat > "$initramfs_dir/init" << 'INITEOF'
 #!/bin/sh
 export PATH=/bin:/sbin
 console=/dev/console
 say() { echo "$@" >$console 2>&1; }
-die() { say "FATAL: $@"; exit 1; }
+# sleep so the message is readable, then crash-reboot: as PID 1 a plain
+# `exit` yields "Attempted to kill init" and the reason is lost.
+die() { say "FATAL: $@"; sleep 5; echo b > /proc/sysrq-trigger; exit 1; }
 
 mkdir -p /proc /sys /dev /run
 mount -t proc none /proc
@@ -150,6 +203,7 @@ mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 mount -t tmpfs tmpfs /run
 
+# create loop device nodes: real hardware often lacks them
 if [ ! -c /dev/loop0 ]; then
     for i in 0 1 2 3 4 5 6 7; do
         mknod /dev/loop$i b 7 $i 2>/dev/null
@@ -159,26 +213,39 @@ if [ ! -c /dev/loop-control ]; then
     mknod /dev/loop-control c 10 237 2>/dev/null
 fi
 
+# load kernel modules: real hardware needs USB storage and fs modules
 modprobe loop 2>/dev/null
 modprobe usb-storage 2>/dev/null
 modprobe sd_mod 2>/dev/null
 modprobe sr_mod 2>/dev/null
 modprobe isofs 2>/dev/null
 modprobe squashfs 2>/dev/null
+modprobe overlay 2>/dev/null
 
 ISO_MNT=/mnt/iso
 mkdir -p $ISO_MNT
 ISO_DEV=""
 
+# Read the kernel cmdline now, while /proc is still reachable here. The
+# "move mounts into sysroot" step below relocates /proc into the new
+# root, after which /proc/cmdline no longer exists.
 KCMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 
+# Collect bootable media candidates from /sys/block/.
+# Whole disks FIRST: a dd'd ISO on USB puts the ISO9660 fs (with
+# rootfs.squashfs) on the WHOLE DISK, while /dev/sdb1 is the FAT ESP.
+# Partitions second, for CD/DVD and partition-split layouts.
 find_parts() {
+    # pass 1: whole disks (all device types, not just sr*/cdrom*)
     for dev in /sys/block/*/; do
         devname="${dev#/sys/block/}"
         devname="${devname%/}"
         case "$devname" in loop*|ram*|dm-*|md*|nbd*) continue ;; esac
-        if [ -b "/dev/$devname" ]; then echo "/dev/$devname"; fi
+        if [ -b "/dev/$devname" ]; then
+            echo "/dev/$devname"
+        fi
     done
+    # pass 2: partitions
     for dev in /sys/block/*/; do
         devname="${dev#/sys/block/}"
         devname="${devname%/}"
@@ -192,6 +259,7 @@ find_parts() {
     done
 }
 
+# Pure probe: always unmount on failure.
 try_mount_iso() {
     [ -b "$1" ] || return 1
     say "Trying $1..."
@@ -204,8 +272,10 @@ try_mount_iso() {
     return 1
 }
 
+# Wait for block devices: poll up to 15s
 say "probing your peripherals..."
 attempts=0
+parts=""
 while [ $attempts -lt 30 ]; do
     parts=$(find_parts)
     [ -n "$parts" ] && break
@@ -213,10 +283,16 @@ while [ $attempts -lt 30 ]; do
     attempts=$((attempts + 1))
 done
 
+if [ -z "$parts" ]; then
+    say "No peripherals found, bad usb?"
+fi
+
+# Try every candidate (whole disks first, then partitions)
 for devpath in $parts; do
     try_mount_iso "$devpath" && break
 done
 
+# Retry once for slow USB devices
 if [ -z "$ISO_DEV" ]; then
     say "Retrying in 5s..."
     sleep 5
@@ -227,21 +303,49 @@ if [ -z "$ISO_DEV" ]; then
 fi
 
 if [ -z "$ISO_DEV" ]; then
-    die "No bootable media found"
+    say "peripherals found: $(ls /dev/sd* /dev/nvme* /dev/vd* /dev/sr* /dev/mmcblk* 2>/dev/null)"
+    die "No bootable peripherals found"
 fi
 
 say "Found ISO on $ISO_DEV"
 
-mkdir -p /tmp/live/root /tmp/live/upper /tmp/live/work /tmp/live/sysroot
-mount -t squashfs -o ro,loop $ISO_MNT/boot/rootfs.squashfs /tmp/live/root || die "Cannot mount squashfs"
+mkdir -p /tmp/live/root /tmp/live/upper /tmp/live/sysroot
+
+# Mount squashfs via loop; if the kernel refuses loop-on-mount, attach a
+# loop device manually and mount that instead.
+if ! mount -t squashfs -o ro,loop "$ISO_MNT/boot/rootfs.squashfs" /tmp/live/root; then
+    say "Squashfs mount failed, trying manual losetup..."
+    LOOPDEV=""
+    for i in 0 1 2 3 4 5 6 7; do
+        # backing_file exists iff the loop device is attached; this also
+        # works with busybox losetup, which has no -f
+        [ -e "/sys/block/loop$i/loop/backing_file" ] && continue
+        LOOPDEV="/dev/loop$i"
+        break
+    done
+    if [ -n "$LOOPDEV" ]; then
+        losetup "$LOOPDEV" "$ISO_MNT/boot/rootfs.squashfs" || die "losetup $LOOPDEV failed"
+        mount -t squashfs -o ro "$LOOPDEV" /tmp/live/root || die "Cannot mount squashfs"
+    else
+        die "Cannot mount squashfs: no free loop device"
+    fi
+fi
 say "Squashfs mounted OK"
 
-mount -t tmpfs -o rw,noatime,mode=755,size=50% none /tmp/live/upper
+# Overlayfs: tmpfs upper so the live root is writable, discarded on poweroff
+mount -t tmpfs -o rw,noatime,mode=755,size=50% none /tmp/live/upper || die "Cannot mount tmpfs for overlay upper"
 mkdir -p /tmp/live/upper/work /tmp/live/upper/root
-mount -t overlay -o lowerdir=/tmp/live/root,upperdir=/tmp/live/upper/root,workdir=/tmp/live/upper/work none /tmp/live/sysroot || die "Cannot mount overlay"
+if ! mount -t overlay -o lowerdir=/tmp/live/root,upperdir=/tmp/live/upper/root,workdir=/tmp/live/upper/work none /tmp/live/sysroot; then
+    # overlay might not be compiled as builtin
+    modprobe overlay 2>/dev/null
+    mount -t overlay -o lowerdir=/tmp/live/root,upperdir=/tmp/live/upper/root,workdir=/tmp/live/upper/work none /tmp/live/sysroot || die "Cannot mount overlay"
+fi
 say "Overlay mounted OK"
 
+# Prepare sysroot
 for d in proc sys dev run tmp; do mkdir -p /tmp/live/sysroot/$d; done
+
+# Move mounts into sysroot
 mount --move /proc /tmp/live/sysroot/proc
 mount --move /sys /tmp/live/sysroot/sys
 mount --move /dev /tmp/live/sysroot/dev
@@ -253,37 +357,57 @@ mount -t tmpfs tmpfs /tmp/live/sysroot/tmp
 
 touch /tmp/live/sysroot/fastboot
 
-# no boot animation: boot straight to openrc-init
-INIT=/sbin/openrc-init
+# PID 1 in the new root: honor init= from the kernel cmdline if the tree
+# put one there (read above, while /proc was still ours), else boot
+# straight to openrc-init, else fall back to /sbin/init.
+INIT=$(printf '%s\n' "$KCMDLINE" | sed -n 's/.*[[:space:]]init=\([^ ]*\).*/\1/p')
+if [ -z "$INIT" ]; then
+    INIT=/sbin/openrc-init
+fi
 if [ ! -x "/tmp/live/sysroot$INIT" ]; then
+    say "init=$INIT not found, falling back to /sbin/init"
     INIT=/sbin/init
 fi
 exec switch_root /tmp/live/sysroot "$INIT"
 INITEOF
-    chmod +x /tmp/initramfs-live/init
+    chmod +x "$initramfs_dir/init"
 
-    rm -f /tmp/initramfs-live.img
-    (cd /tmp/initramfs-live && find . -print0 | cpio -o --format=newc --owner root:root --null > /tmp/initramfs-live.img 2>/dev/null)
-    echo "Initramfs size: $(du -h /tmp/initramfs-live.img | cut -f1)"
+    (cd "$initramfs_dir" && find . -print0 | cpio -o --format=newc --owner root:root --null > "$build_dir/initramfs-live.img" 2>/dev/null)
+    echo "Initramfs size: $(du -h "$build_dir/initramfs-live.img" | cut -f1)"
 
     echo "Assembling ISO tree..."
-    rm -rf "$iso_root"
     mkdir -p "$iso_root/boot" "$iso_root/EFI/BOOT"
 
-    cp /tmp/rootfs.squashfs "$iso_root/boot/rootfs.squashfs"
+    cp "$build_dir/rootfs.squashfs" "$iso_root/boot/rootfs.squashfs"
     cp "$vmlinuz" "$iso_root/boot/"
-    cp /tmp/initramfs-live.img "$iso_root/boot/initramfs-live.img"
-    [ -f "$dir/boot/image.png" ] && cp "$dir/boot/image.png" "$iso_root/boot/" 2>/dev/null || true
-    [ -f "$dir/usr/share/limine/limine-bios-cd.bin" ] && cp "$dir/usr/share/limine/limine-bios-cd.bin" "$iso_root/" 2>/dev/null || true
-    [ -f "$dir/usr/share/limine/limine-uefi-cd.bin" ] && cp "$dir/usr/share/limine/limine-uefi-cd.bin" "$iso_root/" 2>/dev/null || true
-    [ -f "$dir/usr/share/limine/limine-bios.sys" ] && cp "$dir/usr/share/limine/limine-bios.sys" "$iso_root/boot/" 2>/dev/null || true
-    [ -f "$dir/usr/share/limine/BOOTX64.EFI" ] && cp "$dir/usr/share/limine/BOOTX64.EFI" "$iso_root/EFI/BOOT/" 2>/dev/null || true
+    cp "$build_dir/initramfs-live.img" "$iso_root/boot/initramfs-live.img"
+
+    # Limine payload (all required, checked above): El Torito/stage2
+    # images at the ISO root for xorriso -b/--efi-boot, stage3
+    # (limine-bios.sys) both in / and /boot (both are Limine BIOS search
+    # paths), and the EFI executables for the removable-media path some
+    # firmwares use instead of El Torito.
+    cp "$dir/usr/share/limine/limine-bios-cd.bin" "$iso_root/"
+    cp "$dir/usr/share/limine/limine-uefi-cd.bin" "$iso_root/"
+    cp "$dir/usr/share/limine/limine-bios.sys" "$iso_root/"
+    cp "$dir/usr/share/limine/limine-bios.sys" "$iso_root/boot/"
+    cp "$dir/usr/share/limine/BOOTX64.EFI" "$iso_root/EFI/BOOT/"
+    [ -e "$dir/usr/share/limine/BOOTIA32.EFI" ] && cp "$dir/usr/share/limine/BOOTIA32.EFI" "$iso_root/EFI/BOOT/" || true
+    [ -e "$dir/boot/image.png" ] && cp "$dir/boot/image.png" "$iso_root/boot/" || true
+
+    local wallpaper_conf=""
+    if [ -e "$dir/boot/image.png" ]; then
+        wallpaper_conf='wallpaper: boot():/boot/image.png
+wallpaper_style: stretched'
+    fi
 
     cat > "$iso_root/boot/limine.conf" << CONFEOF
 # Limine configuration for Haliade system Live ISO
 
 timeout: $timeout
 serial: yes
+
+$wallpaper_conf
 
 /HaliadeSYS live-env
     protocol: linux
@@ -293,20 +417,23 @@ serial: yes
 CONFEOF
 
     echo "Creating ISO..."
-    xorriso -as mkisofs -R -J -V HALIADE_SYS -b limine-bios-cd.bin -no-emul-boot \
-        -boot-load-size 4 -boot-info-table --efi-boot limine-uefi-cd.bin \
-        -efi-boot-part --efi-boot-image --protective-msdos-label "$iso_root" \
-        -o "$output" 2>&1 | tail -3
+    # Limine USAGE.md hybrid recipe: El Torito BIOS + embedded ESP +
+    # protective MBR/GPT. -hfsplus/-apm-block-size make the image
+    # bootable on Apple firmware, -r keeps RRIP permissions sane.
+    xorriso -as mkisofs -R -r -J -V HALIADE_SYS -b limine-bios-cd.bin -no-emul-boot \
+        -boot-load-size 4 -boot-info-table -hfsplus -apm-block-size 2048 \
+        --efi-boot limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+        --protective-msdos-label "$iso_root" -o "$output" 2>&1 | tail -3
 
-    if [ -x "$limine" ]; then
-        echo "Installing Limine BIOS boot..."
-        "$limine" bios-install "$output" 2>&1 || warn "limine bios-install failed"
-    fi
-
-    rm -rf "$iso_root" /tmp/rootfs.squashfs /tmp/initramfs-live /tmp/initramfs-live.img /tmp/squashfs-excludes
+    # Stage1/stage2 for BIOS boots: this is what makes a dd'd USB stick
+    # boot on BIOS/MBR machines. Failure is fatal: a "successful" ISO
+    # without it has no BIOS support at all.
+    echo "Installing Limine BIOS boot (MBR + stage2)..."
+    "$limine" bios-install "$output" \
+        || die "limine bios-install failed, the ISO would have no BIOS/MBR support"
 
     # Under doas everything lands root-owned: hand the artifacts to the
-    # invoking user — the dir only if WE created it (never adopt an
+    # invoking user, the dir only if WE created it (never adopt an
     # existing system directory), always the ISO itself.
     if [ -n "${DOAS_USER:-}" ]; then
         if [ "$output_dir_created" = true ]; then

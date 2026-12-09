@@ -254,6 +254,21 @@ setup_boot_partition_uefi() {
     fi
 }
 
+# A FAT /boot is mandatory for BIOS boots (Limine's BIOS port reads
+# FAT12/16/32 and ISO9660 only): limine.conf, the kernel and
+# limine-bios.sys must live on FAT. Same expectation as `harness attach
+# boot`, which hard-requires vfat.
+setup_boot_partition_bios() {
+    local part="$1" fstype
+    fstype=$(blkid -s TYPE -o value "$part" 2>/dev/null || echo "")
+    if [ "$fstype" = "vfat" ]; then
+        echo "Boot partition $part is already FAT32."
+        return
+    fi
+    echo "Formatting $part as FAT32 (BIOS /boot)..."
+    mkfs.vfat -v -F 32 "$part" || die "Failed to format $part as FAT32"
+}
+
 format_home_if_needed() {
     local part="$1"
     [ -z "$part" ] && return 0
@@ -271,6 +286,9 @@ mount_target() {
     if detect_uefi; then
         [ -n "$boot" ] || die "--uefi requires a boot partition (ESP)"
         setup_boot_partition_uefi "$boot"
+    else
+        [ -n "$boot" ] || die "--bios requires a boot partition (FAT, mounted at /boot; Limine BIOS cannot read the btrfs root)"
+        setup_boot_partition_bios "$boot"
     fi
     mkdir -p /mnt
     mkdir -p "$mp"
@@ -483,10 +501,16 @@ install_bootloader_uefi() {
         [ -f "$cand" ] && { limine_efi="$cand"; break; }
     done
     if [ -z "$limine_efi" ]; then
-        warn "no BOOTX64.EFI found"
-        return
+        die "no BOOTX64.EFI found in $mp/usr/share/limine"
     fi
-    cp -v "$limine_efi" "$esp_mnt/EFI/BOOT/BOOTX64.EFI" || warn "Failed to copy BOOTX64.EFI"
+    cp -v "$limine_efi" "$esp_mnt/EFI/BOOT/BOOTX64.EFI" || die "Failed to copy BOOTX64.EFI"
+    # 32-bit UEFI machines look for the IA32 variant
+    for cand in "$mp/usr/share/limine/BOOTIA32.EFI" /usr/share/limine/BOOTIA32.EFI; do
+        if [ -f "$cand" ]; then
+            cp -v "$cand" "$esp_mnt/EFI/BOOT/BOOTIA32.EFI" || warn "Failed to copy BOOTIA32.EFI"
+            break
+        fi
+    done
 
     local disk part_num
     if [ -n "$boot" ]; then
@@ -500,28 +524,76 @@ install_bootloader_uefi() {
     echo "UEFI bootloader installed."
 }
 
+# Find an existing BIOS boot partition (GPT type 21686148-...) on disk.
+# sfdisk -d is used instead of blkid: freshly created partitions are
+# not in blkid's cache yet.
+find_bios_boot_part() {
+    local disk="$1" line
+    line=$(sfdisk -d "$disk" 2>/dev/null | grep 'type=21686148-6449-6E6F-744E-656564454649' | head -1) || true
+    [ -n "$line" ] || return 1
+    echo "${line%% :*}"
+}
+
+# Carve a >=32KiB BIOS boot partition (GPT type EF02) out of the slack
+# between the GPT entry array and the first partition. 1MiB-aligned
+# disks leave ~1MiB there. Dies rather than leaving a disk that looks
+# installed but can never BIOS-boot.
+create_bios_boot_part() {
+    local disk="$1"
+    command -v sgdisk >/dev/null 2>&1 || die "sgdisk is required to create a BIOS boot partition"
+    local first min_start
+    first=$(sgdisk -F "$disk" 2>/dev/null) || die "sgdisk cannot read $disk"
+    min_start=$(sfdisk -d "$disk" | grep -o 'start= *[0-9]*' | grep -o '[0-9]*' | sort -n | head -1)
+    [ -n "$min_start" ] || die "no partitions found on $disk"
+    # 64 sectors == 32KiB, the minimum Limine accepts
+    if [ $((min_start - first)) -lt 64 ]; then
+        die "only $((min_start - first)) sectors of slack before partition 1 on $disk; need >=64 (32KiB) for a BIOS boot partition, shrink/move the first partition or create an EF02 partition manually"
+    fi
+    echo "Creating BIOS boot partition in the slack of $disk..." >&2
+    sgdisk -n "0:${first}:$((min_start - 1))" -t 0:EF02 -c 0:"BIOS boot" "$disk" >&2 \
+        || die "failed to create BIOS boot partition on $disk"
+}
+
 install_bootloader_bios() {
     local mp="$1" root="$2"
-    local disk
-    disk=$(echo "$root" | sed 's/[0-9]*$//')
-    disk=$(echo "$disk" | sed 's/p$//')
-    if [ ! -b "$disk" ]; then
-        warn "Could not determine parent disk for $root"
-        return
-    fi
+    local part disk pkname bios_part bios_idx
+    part=$(readlink -f "$root")
+    pkname=$(lsblk -no pkname "$part" 2>/dev/null | head -1 || true)
+    [ -n "$pkname" ] || die "could not determine the parent disk of $root (root must be a partition)"
+    disk="/dev/$pkname"
+    [ -b "$disk" ] || die "parent disk $disk is not a block device"
+
+    # stage3: Limine's BIOS core reads it from root/, /boot, /limine or
+    # /boot/limine of a partition. Without it the disk finds stage1+2
+    # and then nothing. It only ever lives in usr/share/limine.
+    [ -f "$mp/usr/share/limine/limine-bios.sys" ] || die "limine-bios.sys missing from $mp/usr/share/limine"
+    cp -f "$mp/usr/share/limine/limine-bios.sys" "$mp/boot/limine-bios.sys" \
+        || die "failed to install limine-bios.sys into /boot"
+
     if sfdisk -d "$disk" 2>/dev/null | grep -q 'label: gpt'; then
         echo "Detected GPT partition table."
-        if sfdisk -d "$disk" 2>/dev/null | grep -q 'type=21686148-6449-6E6F-744E-656564454649'; then
-            echo "Installing Limine bootloader to $disk..."
-            "$mp/usr/bin/limine" bios-install "$disk" 2>&1 || warn "limine bios-install failed"
-        else
-            echo "Attempting install with --force..."
-            "$mp/usr/bin/limine" bios-install --force "$disk" 2>&1 || warn "limine bios-install failed"
+        bios_part=$(find_bios_boot_part "$disk") || true
+        if [ -z "$bios_part" ]; then
+            create_bios_boot_part "$disk"
+            bios_part=$(find_bios_boot_part "$disk") \
+                || die "BIOS boot partition still not visible after creation"
         fi
+        # 1-based GPT slot number, derived from the device name so it
+        # works even if the kernel has not re-read the table yet
+        # (/dev/sda2 -> 2, /dev/nvme0n1p12 -> 12)
+        bios_idx="${bios_part##*[a-z]}"
+        [ -n "$bios_idx" ] || die "could not determine the BIOS boot partition number for $bios_part"
+        echo "Installing Limine BIOS boot to $disk (stage2 in partition $bios_idx)..."
+        # explicit partition number: works on every Limine version,
+        # without relying on the v10.1+ autodetect
+        "$mp/usr/bin/limine" bios-install "$disk" "$bios_idx" \
+            || die "limine bios-install failed"
     else
-        echo "Installing Limine bootloader to $disk..."
-        "$mp/usr/bin/limine" bios-install "$disk" 2>&1 || warn "limine bios-install failed"
+        echo "Installing Limine BIOS boot to $disk (MBR)..."
+        "$mp/usr/bin/limine" bios-install "$disk" \
+            || die "limine bios-install failed"
     fi
+    echo "BIOS bootloader installed."
 }
 
 install_bootloader() {
@@ -559,6 +631,15 @@ verify_boot_files() {
         missing="$missing initramfs"
     fi
     [ -f "$boot_dir/limine.conf" ] || missing="$missing limine.conf"
+    if ! detect_uefi; then
+        [ -f "$boot_dir/limine-bios.sys" ] || missing="$missing limine-bios.sys"
+        local bfstype
+        bfstype=$(findmnt -no FSTYPE "$boot_dir" 2>/dev/null || echo "")
+        case "$bfstype" in
+            vfat|msdos|iso9660) ;;
+            *) missing="$missing boot-fs(${bfstype:-on-root-fs})" ;;
+        esac
+    fi
     if [ -n "$missing" ]; then
         echo "Error: boot files missing on target:${missing}" >&2
         ls -la "$boot_dir" >&2 || true
@@ -771,9 +852,9 @@ cmd_clone() {
     fix_permissions "$mp"
     update_boot_config "$root" "$boot" "$mp"
     verify_no_live_only
-    verify_boot_files "$mp"
     generate_fstab "$root" "$boot" "$home" "$mp"
     install_bootloader "$mp" "$root" "$boot"
+    verify_boot_files "$mp"
     create_initial_generation "$root" "$mp"
 
     echo "The Haliade system has been successfully cloned and installed."
